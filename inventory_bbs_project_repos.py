@@ -26,10 +26,16 @@ Examples:
     python3 inventory_bbs_project_repos.py --projects ABC
 
 Per-repo columns: project_key, project_name, repo_slug, repo_id, clone_url, is_empty,
-default_branch, is_archived, visibility, is_fork, size (bytes/MB/GB), lfs_enabled,
+default_branch, is_archived, visibility, is_fork, size (bytes/MB/GB), tip_size_mb, lfs_enabled,
 number_of_branches, number_of_tags, number_of_commits (default branch),
-number_of_prs (all states) and open PRs, last_commit_date, last_commit_days,
+number_of_prs (all states) and open PRs, last_commit_date (default branch only), last_commit_days,
 large-file checks (see below), scanned_date, error.
+
+Sizes: size_* comes from the Bitbucket "/sizes" web endpoint, which some servers/auth methods reject.
+When that fails the size columns are left blank (never 0) and the reason, including the HTTP status,
+is in the error column. tip_size_mb is a fallback: the total size of the files at the tip of the
+default branch (no history), filled in by the large-file scan when it completes. number_of_commits is
+counted by paging through the default-branch history, which can be slow on very large repositories.
 
 Large-file check: the files at the tip of the default branch are walked through the REST
 "browse" API. files_over_100mb counts files > 100 MB (this includes the > 400 MB files);
@@ -67,7 +73,7 @@ MAX_LISTED_LARGE_FILES = 20
 REPO_COLUMNS = [
     "project_key", "project_name", "repo_slug", "repo_id", "clone_url",
     "is_empty", "default_branch", "is_archived", "visibility", "is_fork",
-    "size_in_bytes", "size_mb", "size_gb", "lfs_enabled",
+    "size_in_bytes", "size_mb", "size_gb", "tip_size_mb", "lfs_enabled",
     "number_of_branches", "number_of_tags", "number_of_commits",
     "number_of_prs", "number_of_open_prs", "last_commit_date", "last_commit_days",
     "files_over_100mb", "files_over_400mb", "largest_file_mb", "largest_file_path",
@@ -75,7 +81,7 @@ REPO_COLUMNS = [
 ]
 PROJECT_COLUMNS = [
     "project_key", "project_name", "description", "is_public", "number_of_repos",
-    "total_size_gb", "scanned_date",
+    "total_size_gb", "total_tip_size_gb", "scanned_date",
 ]
 
 
@@ -115,6 +121,14 @@ def api_get(session, url, **kwargs):
     return session.get(url, timeout=TIMEOUT, **kwargs)
 
 
+def next_page_start(data, start):
+    """Return the next page offset, guarding against a server that does not advance (infinite loop)."""
+    following = data.get("nextPageStart")
+    if not isinstance(following, int) or following <= start:
+        raise RuntimeError(f"paging did not advance (start={start}, nextPageStart={following})")
+    return following
+
+
 def paged_values(session, url, params=None):
     """Yield every item from a paged Bitbucket REST endpoint."""
     start = 0
@@ -126,11 +140,44 @@ def paged_values(session, url, params=None):
         yield from data.get("values", [])
         if data.get("isLastPage", True):
             return
-        start = data["nextPageStart"]
+        start = next_page_start(data, start)
 
 
 def count_paged(session, url, params=None):
     return sum(1 for _ in paged_values(session, url, params))
+
+
+def fetch_repo_size(session, base_url, project_key, slug):
+    """Repository size in bytes from the /sizes web endpoint; raises with the HTTP status if unusable."""
+    response = api_get(session, f"{base_url}/projects/{project_key}/repos/{slug}/sizes", allow_redirects=False)
+    if response.is_redirect:
+        # Web (non-REST) endpoint: unaccepted credentials (e.g. HTTP access tokens) get sent to the login page
+        raise RuntimeError(f"HTTP {response.status_code} redirect to '{response.headers.get('Location', '')}' "
+                           "(credentials not accepted by this web endpoint; try username/password instead of a token)")
+    if response.status_code != 200:
+        raise RuntimeError(f"HTTP {response.status_code} (repo admin permission may be required)")
+    try:
+        data = response.json()
+    except ValueError:
+        # Typically an HTML login page or an empty body: this web endpoint can reject token/API-style auth
+        raise RuntimeError(f"HTTP 200 but non-JSON response (content-type '{response.headers.get('Content-Type', '')}', "
+                           f"{len(response.content)} bytes)") from None
+    size = data.get("repository") if isinstance(data, dict) else None
+    size = size.get("size") if isinstance(size, dict) else size
+    if not isinstance(size, (int, float)) or size < 0:
+        raise RuntimeError(f"unexpected response format: {str(data)[:100]}")
+    return int(size)
+
+
+def count_commits(session, api):
+    """Count default-branch commits by paging (the 'totalCount' field is capped at limit+1, so it is not used)."""
+    total = 0
+    latest = None
+    for commit in paged_values(session, f"{api}/commits"):
+        if latest is None:
+            latest = commit.get("committerTimestamp")
+        total += 1
+    return total, latest
 
 
 def check_connection(session, base_url):
@@ -173,12 +220,13 @@ def scan_large_files(session, api, max_requests):
     complete = True
     large = []  # (size_bytes, path) for files > LARGE_FILE_MB
     largest = (0, "")
+    total_bytes = 0
     while pending:
         directory = pending.pop()
         start = 0
         while True:
             if requests_made >= max_requests:
-                return large, largest, False
+                return large, largest, False, total_bytes
             requests_made += 1
             url = f"{api}/browse/{quote(directory, safe='/')}" if directory else f"{api}/browse"
             response = api_get(session, url, params={"start": start, "limit": PAGE_SIZE})
@@ -191,14 +239,15 @@ def scan_large_files(session, api, max_requests):
                     pending.append(full)
                 else:
                     size = child.get("size") or 0
+                    total_bytes += size
                     if size > largest[0]:
                         largest = (size, full)
                     if size > LARGE_FILE_MB * MB:
                         large.append((size, full))
             if children.get("isLastPage", True):
                 break
-            start = children["nextPageStart"]
-    return large, largest, complete
+            start = next_page_start(children, start)
+    return large, largest, complete, total_bytes
 
 
 def fetch_repo_details(session, base_url, repo, details, file_scan=True, max_dir_requests=3000):
@@ -234,39 +283,42 @@ def fetch_repo_details(session, base_url, repo, details, file_scan=True, max_dir
             errors.append(f"{label}: {exc}")
             return None
 
-    # Empty repositories return 404 for branches/commits endpoints
-    default_branch = None
-    response = api_get(session, f"{api}/branches/default")
-    if response.status_code == 200:
-        default_branch = response.json().get("displayId")
-    row["default_branch"] = default_branch
-    row["is_empty"] = response.status_code == 404
+    # 204/404 means there is no default branch: either an empty repo or HEAD points to a deleted branch
+    def default_branch_info():
+        response = api_get(session, f"{api}/branches/default")
+        if response.status_code == 200:
+            return response.json().get("displayId"), True
+        if response.status_code in (204, 404):
+            return None, False
+        raise RuntimeError(f"HTTP {response.status_code}")
 
-    size = attempt("size", lambda: api_get(session, f"{base_url}/projects/{project_key}/repos/{slug}/sizes").json())
-    size_bytes = (size or {}).get("repository", 0) if isinstance(size, dict) else 0
-    size_bytes = size_bytes.get("size", 0) if isinstance(size_bytes, dict) else size_bytes
-    size_bytes = size_bytes if isinstance(size_bytes, (int, float)) and size_bytes > 0 else 0
-    row.update({
-        "size_in_bytes": int(size_bytes),
-        "size_mb": round(size_bytes / 1024**2, 2),
-        "size_gb": round(size_bytes / 1024**3, 4),
-    })
+    default_branch, has_default = attempt("default_branch", default_branch_info) or (None, None)
+    row["default_branch"] = default_branch
+
+    size_bytes = attempt("size", lambda: fetch_repo_size(session, base_url, project_key, slug))
+    if size_bytes is not None:  # left blank (not 0) when unavailable
+        row.update({
+            "size_in_bytes": size_bytes,
+            "size_mb": round(size_bytes / 1024**2, 2),
+            "size_gb": round(size_bytes / 1024**3, 4),
+        })
+
+    # Emptiness is decided by the branch count, not the default-branch lookup alone
+    # details=false skips per-branch plugin metadata (ahead/behind, linked PRs), which is costly on large repos
+    row["number_of_branches"] = attempt("branches", lambda: count_paged(session, f"{api}/branches", {"details": "false"}))
+    if row["number_of_branches"] is None:
+        row["is_empty"] = None if has_default is None else not has_default
+    else:
+        row["is_empty"] = row["number_of_branches"] == 0
+    if has_default is False and row["number_of_branches"]:
+        errors.append("default_branch: not found although the repository has branches (HEAD may point to a deleted branch)")
 
     if row["is_empty"]:
-        row.update({"number_of_branches": 0, "number_of_tags": 0, "number_of_commits": 0, "last_commit_date": "No commits"})
+        row.update({"number_of_branches": 0, "number_of_tags": 0, "number_of_commits": 0,
+                    "last_commit_date": "No commits", "tip_size_mb": 0})
     else:
-        row["number_of_branches"] = attempt("branches", lambda: count_paged(session, f"{api}/branches"))
         row["number_of_tags"] = attempt("tags", lambda: count_paged(session, f"{api}/tags"))
-
-        def commit_info():
-            data = api_get(session, f"{api}/commits", params={"limit": 1, "withCounts": "true"}).json()
-            total = data.get("totalCount")
-            if total is None:  # older servers: count by paging through the default branch
-                total = count_paged(session, f"{api}/commits")
-            latest = data["values"][0]["committerTimestamp"] if data.get("values") else None
-            return total, latest
-
-        info = attempt("commits", commit_info)
+        info = attempt("commits", lambda: count_commits(session, api))
         timestamp = None
         if info:
             row["number_of_commits"], timestamp = info
@@ -275,8 +327,9 @@ def fetch_repo_details(session, base_url, repo, details, file_scan=True, max_dir
             row["last_commit_date"] = moment.strftime("%Y-%m-%d %H:%M:%S")
             row["last_commit_days"] = (datetime.now(timezone.utc) - moment).days
 
-    row["number_of_prs"] = attempt("prs", lambda: count_paged(session, f"{api}/pull-requests", {"state": "ALL"}))
-    row["number_of_open_prs"] = attempt("open_prs", lambda: count_paged(session, f"{api}/pull-requests", {"state": "OPEN"}))
+    pr_params = {"withAttributes": "false", "withProperties": "false"}  # only counting, skip heavy PR metadata
+    row["number_of_prs"] = attempt("prs", lambda: count_paged(session, f"{api}/pull-requests", dict(pr_params, state="ALL")))
+    row["number_of_open_prs"] = attempt("open_prs", lambda: count_paged(session, f"{api}/pull-requests", dict(pr_params, state="OPEN")))
 
     # The LFS admin endpoint returns 200 when enabled and 404 when not; other codes mean "unknown"
     def lfs_status():
@@ -294,12 +347,13 @@ def fetch_repo_details(session, base_url, repo, details, file_scan=True, max_dir
     else:
         scan = attempt("file_scan", lambda: scan_large_files(session, api, max_dir_requests))
         if scan:
-            large, largest, complete = scan
+            large, largest, complete, tip_bytes = scan
             large.sort(reverse=True)
             listed = [f"{path} ({size / MB:.1f} MB)" for size, path in large[:MAX_LISTED_LARGE_FILES]]
             if len(large) > MAX_LISTED_LARGE_FILES:
                 listed.append(f"... +{len(large) - MAX_LISTED_LARGE_FILES} more")
             row.update({
+                "tip_size_mb": round(tip_bytes / MB, 2) if complete else None,
                 "files_over_100mb": len(large),
                 "files_over_400mb": sum(1 for size, _ in large if size > HUGE_FILE_MB * MB),
                 "largest_file_mb": round(largest[0] / MB, 2),
@@ -315,6 +369,11 @@ def fetch_repo_details(session, base_url, repo, details, file_scan=True, max_dir
 
 def write_excel(path, repo_rows, project_rows):
     from openpyxl import Workbook
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+
+    def clean(value):
+        # Control characters (e.g. in file paths or server error text) make openpyxl fail the whole save
+        return ILLEGAL_CHARACTERS_RE.sub("?", value) if isinstance(value, str) else value
 
     workbook = Workbook()
     for title, columns, rows in (("Repositories", REPO_COLUMNS, repo_rows), ("Projects", PROJECT_COLUMNS, project_rows)):
@@ -322,7 +381,7 @@ def write_excel(path, repo_rows, project_rows):
         sheet.title = title
         sheet.append(columns)
         for row in rows:
-            sheet.append([row.get(column) for column in columns])
+            sheet.append([clean(row.get(column)) for column in columns])
         sheet.freeze_panes = "A2"
         for index, column in enumerate(columns, start=1):
             width = max([len(column)] + [len(str(row.get(column) or "")) for row in rows[:200]])
@@ -375,7 +434,7 @@ def main():
     for project in projects:
         try:
             project_repos = get_repos(session, base_url, project["key"])
-        except requests.RequestException as exc:
+        except (requests.RequestException, RuntimeError, ValueError) as exc:
             logging.error(f"Could not list repositories for {project['key']}: {exc}")
             continue
         print(f"  {project['key']}: {len(project_repos)} repo(s)")
@@ -408,13 +467,15 @@ def main():
     project_rows = []
     for project in projects:
         project_repo_rows = [r for r in rows if r.get("project_key") == project["key"]]
+        known_sizes = [r["size_gb"] for r in project_repo_rows if r.get("size_gb") is not None]
         project_rows.append({
             "project_key": project["key"],
             "project_name": project.get("name"),
             "description": project.get("description", ""),
             "is_public": project.get("public", False),
             "number_of_repos": len(project_repo_rows),
-            "total_size_gb": round(sum(r.get("size_gb") or 0 for r in project_repo_rows), 4) if details else None,
+            "total_size_gb": round(sum(known_sizes), 4) if details and known_sizes else None,
+            "total_tip_size_gb": round(sum(r.get("tip_size_mb") or 0 for r in project_repo_rows) / 1024, 4) if details else None,
             "scanned_date": scanned,
         })
 
